@@ -195,6 +195,9 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
     uniform float4 rimFade;
     // Strength, depth in px and height in px of the glow.
     uniform float3 glow;
+    // The light in the middle: its strength, the part of the glass it fills, and the px over which
+    // it is gone around that.
+    uniform float3 center;
     uniform float axRim[20];
     uniform half4 axRimColor;
     uniform half4 axTint;
@@ -213,6 +216,16 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
         float low = smoothstep(-glow.y, 0.0, pos.y + glow.z - 1.3 * halfSize.y);
         float spill = low * smoothstep(-glow.y, 0.0, d);
         return saturate(color + half(glow.x * room * room * peaked(spill, 8.0)));
+    }
+    // A soft light in the middle of the glass, weaker on bright glass, and a little noise, which
+    // hides the steps in dark gradients.
+    half3 centerLight(float2 pos, float2 halfSize, float corner, half3 color) {
+        float d = rbox(pos, halfSize * center.y, corner * center.y);
+        float luma = dot(color, half3(0.2126, 0.7152, 0.0722));
+        float room = clamp(1.96 - 1.6 * luma, 0.0, 1.0);
+        float noise = fract(52.9829189 * fract(dot(floor(pos), float2(0.06711056, 0.00583715))));
+        return saturate(color + half(center.x * room * (1.0 - smoothstep(0.0, center.z, d)) +
+                                     0.008 * (noise - 0.5)));
     }
     // The lit line along the edge, brightest at the middle of the bottom and of the top and gone
     // at the sides. It brightens the color of the glass itself.
@@ -384,6 +397,9 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
         if (rimAlpha.x + rimAlpha.y + glow.x > 0.0) {
             rgb = rimLight(pos, halfSize, d, rgb);
             rgb = innerGlow(pos, halfSize, d, rgb);
+        }
+        if (center.x > 0.0) {
+            rgb = centerLight(pos, halfSize, corner, rgb);
         }
         if (axRim[0] > 0.0) {
             rgb = axRimLight(pos, halfSize, corner, d, rgb);
@@ -1117,6 +1133,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         SkV2 rimAlpha{0, 0};
         SkV4 rimFade{0, 1, 0, 1};
         SkV3 glow{0, 1, 0};
+        SkV3 center{0, 1, 1};
         // The cards' materials take AeonLab's edge highlight and tint in place of
         // their own rim.
         const bool card = (material >= 1 && material <= 4) || (material >= 7 && material <= 10) ||
@@ -1136,6 +1153,13 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
             rimFade = rim.fade;
             glow = SkV3{rim.glowAlpha * tune("cos_glow", 1.0f) * highlight, 40 * px,
                         rim.glowOffset * px};
+            if (material <= 4) {
+                // Tiles that are on have more of it, and those in the dark theme almost none.
+                const bool isActive = material == 2 || material == 4;
+                const float light = isActive ? 0.1f : material == 3 ? 0.05f : 0.01f;
+                center = SkV3{light * tune("cos_center", 1.0f) * highlight, 0.65f,
+                              (material == 2 ? 80.0f : 60.0f) * px};
+            }
         }
         glass.uniform("bounds") = SkV4{rect.fLeft, rect.fTop, rect.fRight, rect.fBottom};
         glass.uniform("radius") = corners;
@@ -1143,6 +1167,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         glass.uniform("rimAlpha") = rimAlpha;
         glass.uniform("rimFade") = rimFade;
         glass.uniform("glow") = glow;
+        glass.uniform("center") = center;
         setLensUniforms(glass, glassLens(effectRegion, material, mLiquidGlass));
         paint.setShader(glass.makeShader());
         paint.setAntiAlias(true);
