@@ -24,6 +24,7 @@ namespace {
 constexpr uint32_t kWidth = 256;
 constexpr uint32_t kHeight = 512;
 constexpr char kReducedProperty[] = "debug.renderengine.reduced_blur_backdrop";
+constexpr char kKeepProperty[] = "debug.renderengine.keep_blur_backdrop";
 
 // A picture of what is behind a blur at a reduced size must not be seen in the result. Every test
 // draws the same layers with and without it.
@@ -42,6 +43,7 @@ protected:
 
     void TearDown() override {
         base::SetProperty(kReducedProperty, "");
+        base::SetProperty(kKeepProperty, "");
         mBuffer = nullptr;
         mRE = nullptr;
     }
@@ -83,6 +85,35 @@ protected:
         layer.alpha = 1.0f;
         layer.skipContentDraw = true;
         layer.uniqueLayerId = 2;
+        return layer;
+    }
+
+    static BlurRegion blurRegion(const Rect& bounds, float corner, uint32_t radius,
+                                 int32_t material) {
+        return {.blurRadius = radius,
+                .cornerRadiusTLX = corner,
+                .cornerRadiusTLY = corner,
+                .cornerRadiusTRX = corner,
+                .cornerRadiusTRY = corner,
+                .cornerRadiusBLX = corner,
+                .cornerRadiusBLY = corner,
+                .cornerRadiusBRX = corner,
+                .cornerRadiusBRY = corner,
+                .alpha = 1.0f,
+                .left = bounds.left,
+                .top = bounds.top,
+                .right = bounds.right,
+                .bottom = bounds.bottom,
+                .material = material};
+    }
+
+    // A dark backdrop over the whole layer with one tile of glass on it.
+    static LayerSettings hyperOsLayer(int radius, uint32_t tileRadius) {
+        LayerSettings layer = blurLayer(radius);
+        layer.blurRegions = {blurRegion(Rect(kWidth, kHeight), 0.0f, static_cast<uint32_t>(radius),
+                                        BlurRegion::kHyperOsPanel),
+                             blurRegion(Rect(28, 100, 228, 300), 60.0f, tileRadius,
+                                        BlurRegion::kHyperOsGlass)};
         return layer;
     }
 
@@ -187,6 +218,122 @@ TEST_P(ReducedBlurBackdropTest, looksTheSame_partOfTheScreen) {
     layers.push_back(blurLayer(50));
     layers.back().geometry.boundaries = FloatRect(21, 41, 201, 401);
     expectSameAsFullSize(displaySettings(), layers, /*tolerance=*/0);
+}
+
+TEST_P(ReducedBlurBackdropTest, looksTheSame_glass) {
+    // With the radius of the window, and with another one that is a blur of its own
+    for (const uint32_t tileRadius : {50u, 30u}) {
+        SCOPED_TRACE(tileRadius);
+        auto layers = backdrop();
+        layers.push_back(hyperOsLayer(50, tileRadius));
+        expectSameAsFullSize(displaySettings(), layers);
+    }
+}
+
+TEST_P(ReducedBlurBackdropTest, looksTheSame_glassOnPartOfTheScreen) {
+    // The blur reads a small copy of the output here.
+    auto layers = backdrop();
+    layers.push_back(hyperOsLayer(50, 30));
+    layers.back().geometry.boundaries = FloatRect(8, 40, 248, 480);
+    expectSameAsFullSize(displaySettings(), layers, /*tolerance=*/3);
+}
+
+TEST_P(ReducedBlurBackdropTest, keepsThePictureForTheSameId) {
+    DisplaySettings display = displaySettings();
+    auto layers = backdrop();
+    layers.push_back(blurLayer(50));
+    display.blurBackdropId = 1;
+    display.blurBackdropLayers = layers.size() - 1;
+    const auto first = draw(display, layers);
+
+    // The id says that nothing has changed, so this is not looked at.
+    layers[1].source.solidColor = half3(0.0f, 1.0f, 0.0f);
+    EXPECT_EQ(0, largestDifference(first, draw(display, layers)));
+
+    display.blurBackdropId = 2;
+    EXPECT_GT(largestDifference(first, draw(display, layers)), 50);
+}
+
+TEST_P(ReducedBlurBackdropTest, keepsThePictureForAnotherRadius) {
+    DisplaySettings display = displaySettings();
+    display.blurBackdropId = 1;
+    display.blurBackdropLayers = backdrop().size();
+    const auto drawRadius = [&](int radius) {
+        auto layers = backdrop();
+        layers.push_back(blurLayer(radius));
+        return draw(display, layers);
+    };
+    const auto first = drawRadius(50);
+    const auto larger = drawRadius(94);
+    EXPECT_GT(largestDifference(first, larger), 0);
+    EXPECT_EQ(0, largestDifference(first, drawRadius(50)));
+}
+
+TEST_P(ReducedBlurBackdropTest, drawsAnew_withoutAnId) {
+    DisplaySettings display = displaySettings();
+    auto layers = backdrop();
+    layers.push_back(blurLayer(50));
+    display.blurBackdropId = 1;
+    display.blurBackdropLayers = layers.size() - 1;
+    const auto first = draw(display, layers);
+    layers[1].source.solidColor = half3(0.0f, 1.0f, 0.0f);
+
+    // Another display in between, such as a screenshot, takes the place of the picture.
+    DisplaySettings other = displaySettings();
+    other.namePlusId = "other";
+    EXPECT_GT(largestDifference(first, draw(other, layers)), 50);
+    EXPECT_GT(largestDifference(first, draw(display, layers)), 50);
+}
+
+TEST_P(ReducedBlurBackdropTest, drawsAnew_forOtherLayersThanTheIdIsFor) {
+    DisplaySettings display = displaySettings();
+    auto layers = backdrop();
+    layers.push_back(blurLayer(50));
+    display.blurBackdropId = 1;
+    display.blurBackdropLayers = 1;
+    const auto first = draw(display, layers);
+    layers[1].source.solidColor = half3(0.0f, 1.0f, 0.0f);
+    EXPECT_GT(largestDifference(first, draw(display, layers)), 50);
+}
+
+TEST_P(ReducedBlurBackdropTest, drawsAnew_whenTurnedOff) {
+    base::SetProperty(kKeepProperty, "0");
+    DisplaySettings display = displaySettings();
+    auto layers = backdrop();
+    layers.push_back(blurLayer(50));
+    display.blurBackdropId = 1;
+    display.blurBackdropLayers = layers.size() - 1;
+    const auto first = draw(display, layers);
+    layers[1].source.solidColor = half3(0.0f, 1.0f, 0.0f);
+    EXPECT_GT(largestDifference(first, draw(display, layers)), 50);
+}
+
+TEST_P(ReducedBlurBackdropTest, hyperOsGlass_hasARimInTheColorBehindIt) {
+    const auto pixels =
+            draw(displaySettings(),
+                 {colorLayer(FloatRect(0, 0, kWidth, kHeight), half3(0.1f, 0.3f, 0.5f)),
+                  hyperOsLayer(50, 50)});
+    ASSERT_FALSE(pixels.empty());
+    const auto at = [&](uint32_t x, uint32_t y, int channel) -> int {
+        return pixels[(y * kWidth + x) * 4 + static_cast<uint32_t>(channel)];
+    };
+    // The rim is within two dp, which is not more than this on any device.
+    constexpr uint32_t kRim = 10;
+    int top = 0;
+    int left = 0;
+    int topRed = 0;
+    for (uint32_t i = 0; i < kRim; i++) {
+        top = std::max(top, at(128, 100 + i, 2));
+        topRed = std::max(topRed, at(128, 100 + i, 0));
+        left = std::max(left, at(28 + i, 200, 2));
+    }
+    const int around = at(128, 50, 2);
+    const int fill = at(128, 200, 2);
+    EXPECT_GT(fill, around + 10);
+    EXPECT_GT(top, fill + 30);
+    EXPECT_GT(left, fill + 5);
+    EXPECT_GT(top, left + 5);
+    EXPECT_GT(top, topRed + 30);
 }
 
 // A layer can ask for a backdrop that is only drawn once, with a negative frame rate for its blur.
@@ -298,6 +445,67 @@ TEST_P(StaticBlurBackdropTest, worksWithAnOddSize) {
     const auto first = draw(mDisplay, mLayers);
     changeWhatIsBehind();
     EXPECT_LE(largestDifference(first, draw(mDisplay, mLayers)), 2);
+}
+
+TEST_P(StaticBlurBackdropTest, staysForAnotherRadius) {
+    withAndWithoutReducedPicture([&] {
+        mLayers.back().backgroundBlurRadius = 50;
+        const auto first = draw(mDisplay, mLayers);
+        changeWhatIsBehind();
+        mLayers.back().backgroundBlurRadius = 94;
+        EXPECT_GT(largestDifference(first, draw(mDisplay, mLayers)), 0);
+        mLayers.back().backgroundBlurRadius = 50;
+        EXPECT_EQ(0, largestDifference(first, draw(mDisplay, mLayers)));
+    });
+}
+
+TEST_P(StaticBlurBackdropTest, staysForAnotherContentId) {
+    mDisplay.blurBackdropLayers = mLayers.size() - 1;
+    withAndWithoutReducedPicture([&] {
+        mDisplay.blurBackdropId++;
+        const auto first = draw(mDisplay, mLayers);
+        changeWhatIsBehind();
+        mDisplay.blurBackdropId++;
+        EXPECT_EQ(0, largestDifference(first, draw(mDisplay, mLayers)));
+
+        // The live one must not take the old picture for the new content.
+        mLayers.back().blurThrottlingTargetFps = 0;
+        EXPECT_GT(largestDifference(first, draw(mDisplay, mLayers)), 50);
+    });
+}
+
+TEST_P(StaticBlurBackdropTest, sharesThePictureWithTheLiveOne) {
+    mDisplay.blurBackdropId = 1;
+    mDisplay.blurBackdropLayers = mLayers.size() - 1;
+    mLayers.back().blurThrottlingTargetFps = 0;
+    const auto live = draw(mDisplay, mLayers);
+
+    // The id says that nothing has changed, so nothing is drawn again when the option changes.
+    changeWhatIsBehind();
+    mLayers.back().blurThrottlingTargetFps = -1;
+    EXPECT_EQ(0, largestDifference(live, draw(mDisplay, mLayers)));
+    mLayers.back().blurThrottlingTargetFps = 0;
+    EXPECT_EQ(0, largestDifference(live, draw(mDisplay, mLayers)));
+}
+
+TEST_P(StaticBlurBackdropTest, worksWithoutKeepingTheLiveOne) {
+    base::SetProperty(kKeepProperty, "0");
+    mDisplay.blurBackdropId = 1;
+    mDisplay.blurBackdropLayers = mLayers.size() - 1;
+    const auto first = draw(mDisplay, mLayers);
+    changeWhatIsBehind();
+    EXPECT_EQ(0, largestDifference(first, draw(mDisplay, mLayers)));
+    mLayers.back().blurThrottlingTargetFps = 0;
+    EXPECT_GT(largestDifference(first, draw(mDisplay, mLayers)), 50);
+}
+
+TEST_P(StaticBlurBackdropTest, staysLiveBehindGlass) {
+    mLayers.back() = hyperOsLayer(50, 50);
+    withAndWithoutReducedPicture([&] {
+        const auto first = draw(mDisplay, mLayers);
+        changeWhatIsBehind();
+        EXPECT_GT(largestDifference(first, draw(mDisplay, mLayers)), 20);
+    });
 }
 
 const auto kEngines = ::testing::Combine(

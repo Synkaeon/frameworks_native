@@ -197,6 +197,7 @@ private:
     OutputLayer* mLayerRequestingBackgroundBlur = nullptr;
     uint64_t mBlurSessionId = 0;
     std::unique_ptr<ClientCompositionRequestCache> mClientCompositionRequestCache;
+    BlurBackdropTracker mBlurBackdropTracker;
     std::unique_ptr<planner::Planner> mPlanner;
     std::unique_ptr<HwcAsyncWorker> mHwComposerAsyncWorker;
 

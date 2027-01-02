@@ -94,7 +94,6 @@ private:
     static constexpr uint64_t kProtectedUsageFlags =
             kUnprotectedUsageFlags | BufferUsage::PROTECTED;
 
-    sk_sp<SkRuntimeEffect> mQuarterResDownSampleBlurEffect;
     sk_sp<SkRuntimeEffect> mHalfResDownSampleBlurEffect;
     sk_sp<SkRuntimeEffect> mUpSampleBlurEffect;
 

@@ -114,6 +114,13 @@ struct DisplaySettings {
 
     // Changes each time the output starts showing a background blur, 0 outside of one.
     uint64_t blurSessionId = 0;
+
+    // Stands for the content of the lowest blurBackdropLayers layers on this display, which a blur
+    // right above them samples. The same id means that they look the same as before, so a picture
+    // of them can be used again. 0 if that is not known. It tells nothing about how to draw, so it
+    // doesn't count when settings are compared.
+    uint64_t blurBackdropId = 0;
+    size_t blurBackdropLayers = 0;
 };
 
 static inline bool operator==(const DisplaySettings& lhs, const DisplaySettings& rhs) {

@@ -116,10 +116,15 @@ public:
     // Whether generateTemporaryImage() honours setInputImageScale().
     virtual bool supportsScaledInput() const { return false; }
 
-    // Scale of the blur input relative to blurRect's coordinates.
+    // Scale of the blur input relative to blurRect's coordinates, for the images and the regions
+    // that are generated and drawn next. kInputScale is the smallest.
     void setInputImageScale(float scale) { mInputImageScale = scale; }
 
     bool drawsPlainBlur() const { return !mLiquidGlass; }
+
+    // Draws input over the whole canvas at a scale that setInputImageScale() takes, for a filter
+    // that supports it.
+    void drawScaledInput(SkCanvas* canvas, const sk_sp<SkImage>& input, float scale) const;
 
     // Liquid Glass (material 0) under white text: bright backdrops are toned down. The client's
     // BackgroundBlurDrawable.MATERIAL_GLASS_DIMMED.
@@ -130,6 +135,9 @@ public:
 
 protected:
     float mInputImageScale = 1.0f;
+
+    // Shrinks an image to kInputScale. Filters that support a scaled input have one.
+    sk_sp<SkRuntimeEffect> mQuarterResDownSampleBlurEffect;
 
 private:
     // The shader of the backdrop or the glass of HyperOS or One UI, null for any other material.

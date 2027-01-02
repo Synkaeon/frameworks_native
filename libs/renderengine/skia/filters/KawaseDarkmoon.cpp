@@ -297,7 +297,9 @@ sk_sp<SkImage> KawaseDarkmoon::generateTemporaryImage(SkiaGpuContext* context,
                  input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, kLinearSampling),
                  clampInput ? &inputClamp : nullptr, blurMatrix,
                  0, // unused: the down-sample effect hardcodes its offsets
-                 1.0f, mQuarterResDownSampleBlurEffect);
+                 1.0f,
+                 // Without a radius this one copies an input that is small enough already.
+                 inputScale <= kInputScale ? mUpSampleBlurEffect : mQuarterResDownSampleBlurEffect);
     }
 
     // Remaining 2x down-samples.

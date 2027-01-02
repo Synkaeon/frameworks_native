@@ -427,10 +427,7 @@ void SkiaRenderEngine::finishRenderingAndAbandonContexts() {
     // before ~SkiaGpuContext is called.
     mTextureCleanupMgr.setDeferredStatus(false);
     mTextureCleanupMgr.cleanup();
-    mCompositionLayerSurface.reset();
-    mBlurInputCopySurface.reset();
-    mReducedBackdropSurface.reset();
-    mStaticBackdrop = {};
+    resetBlurSurfaces();
 
     // ~SkiaGpuContext must be called before GPU API contexts are torn down.
     mContext.reset();
@@ -445,10 +442,7 @@ void SkiaRenderEngine::useProtectedContext(bool useProtectedContext) {
 
     // Release the cached surface while its owning context is still active. Graphite surfaces
     // have no recordingContext(), so that comparison alone cannot detect a context switch.
-    mCompositionLayerSurface.reset();
-    mBlurInputCopySurface.reset();
-    mReducedBackdropSurface.reset();
-    mStaticBackdrop = {};
+    resetBlurSurfaces();
 
     // If the active context's cache management policy is to get rid of purgeable resources upon
     // switching contexts, then handle doing so here.
@@ -472,10 +466,7 @@ void SkiaRenderEngine::useProtectedContext(bool useProtectedContext) {
 
 void SkiaRenderEngine::abandonProtectedContext() {
     // May belong to the context that is about to go away.
-    mCompositionLayerSurface.reset();
-    mBlurInputCopySurface.reset();
-    mReducedBackdropSurface.reset();
-    mStaticBackdrop = {};
+    resetBlurSurfaces();
     for (auto& [_, chainPtr] : mActiveBlurSwapChains) {
         if (chainPtr) {
             for (int i = 0; i < kMaxSurfaces; i++) {
@@ -1005,6 +996,15 @@ static bool reducedBlurBackdropEnabled() {
 #endif
 }
 
+static bool keepBlurBackdropEnabled() {
+#if defined(__BIONIC__)
+    static base::CachedBoolProperty enabled("debug.renderengine.keep_blur_backdrop");
+    return enabled.Get(true);
+#else
+    return true;
+#endif
+}
+
 // Whether the blur filter takes an input of reduced resolution for an output of this size.
 bool SkiaRenderEngine::canReduceBackdrop(SkISize outputSize) const {
     // Of an odd size the last row would be a half pixel, and come out too dark.
@@ -1012,16 +1012,25 @@ bool SkiaRenderEngine::canReduceBackdrop(SkISize outputSize) const {
             outputSize.width() % 2 == 0 && outputSize.height() % 2 == 0;
 }
 
-// Whether the plain blur of `layer` covers the output, so that nothing behind it stays sharp.
+// Whether the blur of `layer` covers the output, so that nothing behind it stays sharp. Its blur
+// regions then read the picture of what is behind it too, which needs no copy as nothing is painted
+// into it.
 bool SkiaRenderEngine::coversOutputWithBlur(const LayerSettings& layer,
                                             const DisplaySettings& display, SkCanvas* dstCanvas) {
-    if (CC_UNLIKELY(mCapture.isCaptureRunning()) || !mBlurFilter->drawsPlainBlur()) {
+    if (CC_UNLIKELY(mCapture.isCaptureRunning())) {
         return false;
     }
     if (layer.backgroundBlurRadius < kReducedBackdropMinBlurRadius ||
         layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius() ||
-        !layer.blurRegions.empty() || layer.postProcessEffect) {
+        layer.postProcessEffect) {
         return false;
+    }
+    for (const BlurRegion& region : layer.blurRegions) {
+        // A weak one shows some of what is behind it without blur.
+        if (region.blurRadius > 0 && !region.isShadeBackdropMarker() &&
+            region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
+            return false;
+        }
     }
 
     SkAutoCanvasRestore autoRestore(dstCanvas, true);
@@ -1035,6 +1044,15 @@ bool SkiaRenderEngine::coversOutputWithBlur(const LayerSettings& layer,
         return false;
     }
     return matrix.mapRect(bounds.rect()).contains(SkRect::Make(dstCanvas->getDeviceClipBounds()));
+}
+
+// Lets go of the surfaces and pictures that blurs keep across frames.
+void SkiaRenderEngine::resetBlurSurfaces() {
+    mCompositionLayerSurface.reset();
+    mBlurInputCopySurface.reset();
+    mLiveBackdrop = {};
+    mStaticBackdrop = {};
+    mKeptBlur = {};
 }
 
 class AutoSaveRestore {
@@ -1066,6 +1084,72 @@ static SkRRect getBlurRRect(const BlurRegion& region) {
     SkRRect roundedRect;
     roundedRect.setRectRadii(rect, radii);
     return roundedRect;
+}
+
+// The scale of the copy that the blurs of `layer` need of what was drawn so far, or 0 if they can
+// read it from the output itself.
+float SkiaRenderEngine::getBlurInputCopyScale(const LayerSettings& layer, SkISize size) const {
+    const uint32_t backgroundRadius =
+            static_cast<uint32_t>(std::max(layer.backgroundBlurRadius, 0));
+    const float crossFadeRadius = mBlurFilter->getMaxCrossFadeRadius();
+    uint32_t smallestRadius = backgroundRadius > 0 ? backgroundRadius : UINT32_MAX;
+    bool needsCopy = false;
+    bool samplesInput = false;
+    for (const BlurRegion& region : layer.blurRegions) {
+        if (region.blurRadius == 0 || region.isShadeBackdropMarker()) continue;
+        smallestRadius = std::min(smallestRadius, region.blurRadius);
+        // The layer's own blur regions (Liquid Glass tiles and notification cards in the shade) are
+        // drawn after its backdrop blur. Without a copy they would blur the backdrop just drawn
+        // instead of what lies behind the window. With the same radius they share its blur, which
+        // is generated before.
+        needsCopy |= backgroundRadius > 0 && region.blurRadius != backgroundRadius;
+        // Glass slabs sample the unblurred input whatever their blur radius is.
+        samplesInput |= mBlurFilter->glassSamplesInput(region.material) &&
+                (BlurFilter::isTonedMaterial(region.material) || !getBlurRRect(region).isRect());
+    }
+    const bool crossFades = !mBlurFilter->supportsPipelining() && smallestRadius < crossFadeRadius;
+    if (!needsCopy && !samplesInput && !crossFades) return 0.0f;
+
+    const bool needsFullSize = smallestRadius < crossFadeRadius ||
+            (layer.postProcessEffect &&
+             layer.postProcessTarget == LayerSettings::SampleTarget::Behind);
+    if (needsFullSize || !reducedBlurBackdropEnabled() || !mBlurFilter->supportsScaledInput() ||
+        CC_UNLIKELY(mCapture.isCaptureRunning())) {
+        return 1.0f;
+    }
+    // Every pixel of a copy stands for the same number of pixels.
+    const auto isDivisible = [&size](int by) {
+        return size.width() % by == 0 && size.height() % by == 0;
+    };
+    if (!samplesInput && smallestRadius >= kReducedBackdropMinBlurRadius && isDivisible(4)) {
+        return BlurFilter::kInputScale;
+    }
+    return isDivisible(2) ? kReducedBackdropScale : 1.0f;
+}
+
+// Copies `source` at `scale` into a surface that is kept across frames, and makes that one if it
+// doesn't fit. A scale below 1 needs a filter that supports it.
+bool SkiaRenderEngine::copyBlurInput(SkSurface* source, float scale, sk_sp<SkSurface>* copy) const {
+    const SkImageInfo& sourceInfo = source->imageInfo();
+    const SkImageInfo copyInfo = sourceInfo.makeWH(static_cast<int>(sourceInfo.width() * scale),
+                                                   static_cast<int>(sourceInfo.height() * scale));
+    if (!*copy || (*copy)->imageInfo() != copyInfo ||
+        (*copy)->recordingContext() != source->recordingContext()) {
+        *copy = source->makeSurface(copyInfo);
+    }
+    if (!*copy) return false;
+
+    // What the surface was used for before may have left its canvas scaled.
+    SkCanvas* canvas = (*copy)->getCanvas();
+    canvas->restoreToCount(1);
+    if (scale < 1.0f) {
+        mBlurFilter->drawScaledInput(canvas, source->makeTemporaryImage(), scale);
+    } else {
+        SkPaint paint;
+        paint.setBlendMode(SkBlendMode::kSrc);
+        canvas->drawImage(source->makeTemporaryImage(), 0, 0, SkSamplingOptions(), &paint);
+    }
+    return true;
 }
 
 // The fill of toned glass where blur is off.
@@ -1241,6 +1325,9 @@ void SkiaRenderEngine::drawLayersInternal(
     const LayerSettings* staticBlurLayer = nullptr;
     StaticBackdrop staticBackdrop;
     bool reusesStaticBackdrop = false;
+    // Whether the layers behind the blur are in a picture from before, the static or the live one.
+    bool reusesBackdrop = false;
+    uint64_t backdropPictureId = 0;
     const bool reducesBackdrop =
             mBlurFilter && canReduceBackdrop(dstSurface->imageInfo().dimensions());
     const float blurBackdropScale = reducesBackdrop ? kReducedBackdropScale : 1.0f;
@@ -1250,8 +1337,9 @@ void SkiaRenderEngine::drawLayersInternal(
     if (mBlurFilter) {
         if (display.blurSessionId != 0 && !display.skipBlurTracking && !mInProtectedContext) {
             for (const auto& layer : layers) {
-                if (layer.blurThrottlingTargetFps < 0 &&
-                    layerSamplesBehind(layer, ctModifiesAlpha) &&
+                // Glass and blur regions keep the live backdrop.
+                if (layer.blurThrottlingTargetFps < 0 && layer.blurRegions.empty() &&
+                    mBlurFilter->drawsPlainBlur() && layerSamplesBehind(layer, ctModifiesAlpha) &&
                     coversOutputWithBlur(layer, display, dstCanvas)) {
                     staticBlurLayer = &layer;
                     break;
@@ -1268,17 +1356,18 @@ void SkiaRenderEngine::drawLayersInternal(
             }
             staticBackdrop.blurLayerId = staticBlurLayer->uniqueLayerId;
             staticBackdrop.dimmingRatio = std::lround(displayDimmingRatio * 255.f);
-            reusesStaticBackdrop = mStaticBackdrop.surface &&
-                    mStaticBackdrop.surface->imageInfo() == backdropInfo &&
+            reusesStaticBackdrop = mStaticBackdrop.backdrop.surface &&
+                    mStaticBackdrop.backdrop.surface->imageInfo() == backdropInfo &&
                     mStaticBackdrop.display == staticBackdrop.display &&
                     mStaticBackdrop.blurLayerId == staticBackdrop.blurLayerId &&
                     mStaticBackdrop.dimmingRatio == staticBackdrop.dimmingRatio;
         }
         if (!reusesStaticBackdrop &&
             (staticBlurLayer || mStaticBackdrop.display.namePlusId == display.namePlusId)) {
-            // The next backdrop is drawn into its surface.
-            if (reducesBackdrop && mStaticBackdrop.surface) {
-                mReducedBackdropSurface = std::move(mStaticBackdrop.surface);
+            // The next backdrop is drawn into its surface, or uses the picture if it is still
+            // right.
+            if (reducesBackdrop && mStaticBackdrop.backdrop.surface) {
+                mLiveBackdrop = std::move(mStaticBackdrop.backdrop);
             }
             mStaticBackdrop = {};
         }
@@ -1297,27 +1386,50 @@ void SkiaRenderEngine::drawLayersInternal(
             // Backdrop fully overwritten by the blur: render it straight to a low-res blur input.
             if (reusesStaticBackdrop ||
                 (!hasBlur && reducesBackdrop && coversOutputWithBlur(layer, display, dstCanvas))) {
-                // Kept across frames like the composition layer below.
-                if (!reusesStaticBackdrop &&
-                    (!mReducedBackdropSurface ||
-                     mReducedBackdropSurface->imageInfo() != backdropInfo ||
-                     mReducedBackdropSurface->recordingContext() !=
-                             dstSurface->recordingContext())) {
-                    mReducedBackdropSurface =
-                            context->createRenderTarget(backdropInfo, &dstSurface->props(),
-                                                        "ReducedBlurBackdrop");
+                BlurBackdrop backdrop;
+                if (reusesStaticBackdrop) {
+                    backdrop = mStaticBackdrop.backdrop;
+                    reusesBackdrop = true;
+                } else {
+                    // Kept across frames like the composition layer below.
+                    if (!mLiveBackdrop.surface ||
+                        mLiveBackdrop.surface->imageInfo() != backdropInfo ||
+                        mLiveBackdrop.surface->recordingContext() !=
+                                dstSurface->recordingContext()) {
+                        mLiveBackdrop = {};
+                        mLiveBackdrop.surface =
+                                context->createRenderTarget(backdropInfo, &dstSurface->props(),
+                                                            "ReducedBlurBackdrop");
+                    }
+                    // Only what the id was made for: the layers below this one, and never protected
+                    // content. Without an id the picture is good for this frame alone.
+                    const size_t layersBehind = static_cast<size_t>(&layer - layers.data());
+                    const uint64_t contentId = keepBlurBackdropEnabled() && !mInProtectedContext &&
+                                    display.blurBackdropLayers == layersBehind
+                            ? display.blurBackdropId
+                            : 0;
+                    reusesBackdrop = mLiveBackdrop.surface && mLiveBackdrop.pictureId != 0 &&
+                            contentId != 0 && contentId == mLiveBackdrop.contentId;
+                    if (!reusesBackdrop) {
+                        mLiveBackdrop.contentId = contentId;
+                        mLiveBackdrop.pictureId = contentId != 0 || &layer == staticBlurLayer
+                                ? ++mLastBackdropPictureId
+                                : 0;
+                    }
+                    backdrop = mLiveBackdrop;
                 }
-                sk_sp<SkSurface> backdrop =
-                        reusesStaticBackdrop ? mStaticBackdrop.surface : mReducedBackdropSurface;
-                if (backdrop) {
-                    SFTRACE_NAME(reusesStaticBackdrop ? "StaticBlurBackdrop"
-                                                      : "ReducedBlurBackdrop");
+                if (backdrop.surface) {
+                    SFTRACE_NAME(reusesStaticBackdrop     ? "StaticBlurBackdrop"
+                                         : reusesBackdrop ? "KeptBlurBackdrop"
+                                                          : "ReducedBlurBackdrop");
                     if (&layer == staticBlurLayer && !reusesStaticBackdrop) {
                         // Nothing else may be drawn into it from now on.
-                        staticBackdrop.surface = std::move(mReducedBackdropSurface);
+                        mLiveBackdrop = {};
+                        staticBackdrop.backdrop = backdrop;
                         mStaticBackdrop = staticBackdrop;
                     }
-                    activeSurface = std::move(backdrop);
+                    backdropPictureId = backdrop.pictureId;
+                    activeSurface = std::move(backdrop.surface);
                     canvas = activeSurface->getCanvas();
                     canvas->restoreToCount(1);
                     blurCompositionLayer = &layer;
@@ -1458,7 +1570,7 @@ void SkiaRenderEngine::drawLayersInternal(
     }
 
     // Clear the entire canvas with a transparent black to prevent ghost images.
-    if (!reusesStaticBackdrop) {
+    if (!reusesBackdrop) {
         canvas->clear(SK_ColorTRANSPARENT);
     }
     if (backdropScale != 1.0f) {
@@ -1624,10 +1736,11 @@ void SkiaRenderEngine::drawLayersInternal(
         }
 #endif
     for (const auto& layer : layers) {
-        if (reusesStaticBackdrop && blurCompositionLayer != &layer) {
+        // The layers up to the blur are in the picture from before.
+        if (reusesBackdrop && blurCompositionLayer != &layer) {
             continue;
         }
-        reusesStaticBackdrop = false;
+        reusesBackdrop = false;
 
         SFTRACE_FORMAT("DrawLayer: %s", layer.name.c_str());
 
@@ -1637,12 +1750,14 @@ void SkiaRenderEngine::drawLayersInternal(
 
         sk_sp<SkImage> blurInput;
         float blurInputScale = 1.0f;
+        uint64_t blurInputPictureId = 0;
         if (blurCompositionLayer == &layer) {
             LOG_THREAD_STATE_AND_CRASH_IF(activeSurface == dstSurface);
             LOG_THREAD_STATE_AND_CRASH_IF(canvas == dstCanvas);
 
             blurInput = activeSurface->makeTemporaryImage();
             blurInputScale = backdropScale;
+            blurInputPictureId = backdropPictureId;
 
             // blit the offscreen framebuffer into the destination AHB. This ensures that
             // even if the blurred image does not cover the screen (for example, during
@@ -1725,78 +1840,36 @@ void SkiaRenderEngine::drawLayersInternal(
                 // The backdrop was drawn straight to the output, as a layer below has blur too or
                 // the filter needs the full resolution.
                 if (!blurInput && &layer == staticBlurLayer) {
-                    if (sk_sp<SkSurface> backdrop = activeSurface->makeSurface(backdropInfo)) {
-                        SFTRACE_NAME("CopyStaticBlurBackdrop");
-                        SkPaint copyPaint;
-                        copyPaint.setBlendMode(SkBlendMode::kSrc);
-                        SkCanvas* copyCanvas = backdrop->getCanvas();
-                        copyCanvas->clear(SK_ColorTRANSPARENT);
-                        {
-                            SkAutoCanvasRestore copyAutoRestore(copyCanvas, true);
-                            copyCanvas->scale(blurBackdropScale, blurBackdropScale);
-                            copyCanvas->drawImage(activeSurface->makeTemporaryImage(), 0, 0,
-                                                  SkSamplingOptions(SkFilterMode::kLinear),
-                                                  &copyPaint);
-                        }
-                        blurInput = backdrop->makeTemporaryImage();
+                    BlurBackdrop backdrop;
+                    // The surface of the live one is free if no layer below uses it.
+                    if (blurCompositionLayer == nullptr) {
+                        backdrop.surface = std::move(mLiveBackdrop.surface);
+                        mLiveBackdrop = {};
+                    }
+                    SFTRACE_NAME("CopyStaticBlurBackdrop");
+                    if (copyBlurInput(activeSurface.get(), blurBackdropScale, &backdrop.surface)) {
+                        backdrop.pictureId = ++mLastBackdropPictureId;
+                        blurInput = backdrop.surface->makeTemporaryImage();
                         blurInputScale = blurBackdropScale;
-                        staticBackdrop.surface = std::move(backdrop);
+                        blurInputPictureId = backdrop.pictureId;
+                        staticBackdrop.backdrop = std::move(backdrop);
                         mStaticBackdrop = staticBackdrop;
                     }
                 }
                 // if multiple layers have blur, then we need to take a snapshot now because
                 // only the lowest layer will have blurImage populated earlier
                 if (!blurInput) {
-                    bool requiresCrossFadeWithBlurInput = false;
-                    if (!mBlurFilter->supportsPipelining()) {
-                        if (layer.backgroundBlurRadius > 0 &&
-                            layer.backgroundBlurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                            requiresCrossFadeWithBlurInput = true;
-                        }
-                        for (auto region : layer.blurRegions) {
-                            if (!region.isShadeBackdropMarker() &&
-                                region.blurRadius < mBlurFilter->getMaxCrossFadeRadius()) {
-                                requiresCrossFadeWithBlurInput = true;
-                            }
-                        }
-                    }
-                    // The layer's own blur regions (Liquid Glass tiles and notification cards in
-                    // the shade) are drawn after its backdrop blur. Without a copy they would blur
-                    // the backdrop just drawn instead of what lies behind the window, so their
-                    // own blur radius would barely show.
-                    if (layer.backgroundBlurRadius > 0 && hasBlurRegions(layer)) {
-                        requiresCrossFadeWithBlurInput = true;
-                    }
-                    // Glass slabs sample the unblurred input whatever their blur radius is.
-                    for (const auto& region : layer.blurRegions) {
-                        if (region.blurRadius > 0 && !region.isShadeBackdropMarker() &&
-                            mBlurFilter->glassSamplesInput(region.material) &&
-                            (BlurFilter::isTonedMaterial(region.material) ||
-                             !getBlurRRect(region).isRect())) {
-                            requiresCrossFadeWithBlurInput = true;
-                        }
-                    }
-                    if (requiresCrossFadeWithBlurInput) {
-                        // If we require cross fading with the blur input, we need to make sure we
-                        // make a copy of the surface to the image since we will be writing to the
-                        // surface while sampling the blurInput. Copy into a surface kept across
-                        // frames: a snapshot would be copied on write into a freshly allocated
-                        // full-screen image every frame, which stalls RenderEngine for several ms.
-                        if (!mBlurInputCopySurface ||
-                            mBlurInputCopySurface->imageInfo() != activeSurface->imageInfo() ||
-                            mBlurInputCopySurface->recordingContext() !=
-                                    activeSurface->recordingContext()) {
-                            mBlurInputCopySurface =
-                                    activeSurface->makeSurface(activeSurface->imageInfo());
-                        }
-                        if (mBlurInputCopySurface) {
-                            SkPaint copyPaint;
-                            copyPaint.setBlendMode(SkBlendMode::kSrc);
-                            SkCanvas* copyCanvas = mBlurInputCopySurface->getCanvas();
-                            copyCanvas->restoreToCount(1);
-                            copyCanvas->drawImage(activeSurface->makeTemporaryImage(), 0, 0,
-                                                  SkSamplingOptions(), &copyPaint);
+                    const float copyScale =
+                            getBlurInputCopyScale(layer, activeSurface->imageInfo().dimensions());
+                    if (copyScale > 0.0f) {
+                        // Sampling the surface while it is written to needs a copy of it. Copy into
+                        // a surface kept across frames: a snapshot would be copied on write into a
+                        // freshly allocated full-screen image every frame, which stalls
+                        // RenderEngine for several ms.
+                        SFTRACE_FORMAT("BlurInputCopy %.2f", copyScale);
+                        if (copyBlurInput(activeSurface.get(), copyScale, &mBlurInputCopySurface)) {
                             blurInput = mBlurInputCopySurface->makeTemporaryImage();
+                            blurInputScale = copyScale;
                         } else {
                             blurInput = activeSurface->makeImageSnapshot();
                         }
@@ -1804,6 +1877,7 @@ void SkiaRenderEngine::drawLayersInternal(
                         blurInput = activeSurface->makeTemporaryImage();
                     }
                 }
+                mBlurFilter->setInputImageScale(blurInputScale);
 
                 sk_sp<SkImage> temporaryBlurredImage = nullptr; // Might be reused by blur regions.
                 nsecs_t targetIntervalNs = (layer.blurThrottlingTargetFps > 0)
@@ -1822,6 +1896,17 @@ void SkiaRenderEngine::drawLayersInternal(
                                        layer.uniqueLayerId, radius);
                         return mPersistentBlurCache[key].image;
                     }
+
+                    // The last blur is still there as long as nothing else was blurred after it. It
+                    // is the same again if nothing behind it has changed.
+                    const uint64_t pictureId =
+                            mBlurFilter->supportsPipelining() ? 0 : blurInputPictureId;
+                    if (pictureId != 0 && mKeptBlur.image && mKeptBlur.pictureId == pictureId &&
+                        mKeptBlur.radius == radius && mKeptBlur.rect == imageRect) {
+                        SFTRACE_FORMAT("KeptBlur, BlurRadius: %u", radius);
+                        return mKeptBlur.image;
+                    }
+                    mKeptBlur = {};
 
                     SFTRACE_FORMAT("BlurCache Miss, uniqueLayerId: %u, BlurRadius: %u",
                                    layer.uniqueLayerId, radius);
@@ -1885,11 +1970,12 @@ void SkiaRenderEngine::drawLayersInternal(
                     // Result is only valid until the next call to generateTemporaryImage (for a
                     // given BlurFilter). Safe to invalidate after all desired drawBlurRegion
                     // invocations have been made for a particular blurred SkImage.
-                    mBlurFilter->setInputImageScale(blurInputScale);
                     sk_sp<SkImage> blurredImage =
                             mBlurFilter->generateTemporaryImage(context, display, radius, blurInput,
                                                                 imageRect, swapChainPtr);
-                    mBlurFilter->setInputImageScale(1.0f);
+                    if (pictureId != 0) {
+                        mKeptBlur = {pictureId, radius, imageRect, blurredImage};
+                    }
 
                     if (layer.blurThrottlingTargetFps > 0 &&
                         FlagManager::getInstance().lower_blur_fps() &&
