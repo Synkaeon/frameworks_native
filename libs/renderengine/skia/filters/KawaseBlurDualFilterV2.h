@@ -58,6 +58,7 @@ public:
     bool supportsPipelining() const override {
         return FlagManager::getInstance().kawase2_off_critical_path();
     }
+    bool supportsScaledInput() const override { return true; }
 
     struct FilterParams {
         int passes;
@@ -109,7 +110,7 @@ private:
                   const sk_sp<SkRuntimeEffect>&, const char* label) const;
 
     void blurInto(const sk_sp<SkSurface>& drawSurface, const sk_sp<SkShader> input,
-                  const SkIRect& srcRect, const SkMatrix& srcRectToInputMatrix,
+                  const SkRect& srcRect, const SkMatrix& srcRectToInputMatrix,
                   const bool inputEdgesNeedClamp, const float radius, const float alpha,
                   const sk_sp<SkRuntimeEffect>&, const char* label) const;
 
