@@ -132,6 +132,10 @@ protected:
     float mInputImageScale = 1.0f;
 
 private:
+    // The shader of the backdrop or the glass of HyperOS or One UI, null for any other material.
+    sk_sp<SkShader> makeStyleGlass(const SkRRect& region, int32_t material,
+                                   sk_sp<SkShader> blurred) const;
+
     SkPaint setupBlurPaint(SkCanvas* canvas, const uint32_t blurRadius, const float zoomScale,
                            const float blurAlpha, const SkRect& blurRect,
                            sk_sp<SkImage> blurredImage, sk_sp<SkImage> input);
@@ -146,6 +150,9 @@ private:
     // PenguinOS Liquid Glass: rounded blur regions drawn as a lens with a lit rim
     const sk_sp<SkRuntimeEffect> mLiquidGlassEffect;
     const sk_sp<SkRuntimeEffect> mCosGlassEffect;
+    // The backdrops of HyperOS and One UI, and the glass of HyperOS
+    const sk_sp<SkRuntimeEffect> mShadePanelEffect;
+    const sk_sp<SkRuntimeEffect> mHyperOsGlassEffect;
     bool mLiquidGlass = false;
 };
 
