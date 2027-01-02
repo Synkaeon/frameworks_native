@@ -33,6 +33,8 @@ X(KawaseDarkmoon_HalfResDownSampleBlurEffect,               22)
 X(KawaseDarkmoon_UpSampleBlurEffect,                        23)
 X(LiquidGlassEffect,                                        24)
 X(CosGlassEffect,                                           25)
+X(ShadePanelEffect,                                         26)
+X(HyperOsGlassEffect,                                       27)
 
  // IMPORTANT: Do not change the order of existing effects in this list.
  //

@@ -1068,6 +1068,22 @@ static SkRRect getBlurRRect(const BlurRegion& region) {
     return roundedRect;
 }
 
+// The fill of toned glass where blur is off.
+static SkColor getFlatFill(const BlurRegion& region) {
+    switch (region.material) {
+        case BlurRegion::kHyperOsPanel:
+            return 0xE61B1B1B;
+        case BlurRegion::kHyperOsGlass:
+            return 0x21FFFFFF;
+        case BlurRegion::kOneUiPanel:
+            return 0xE6252525;
+        case BlurRegion::kFaceLight:
+            return 0xA6F2F2F2;
+    }
+    if (region.isPanel()) return 0xB3000000;
+    return region.isOnPanel() ? 0x59666666 : 0x8C1C1C1E;
+}
+
 // Arbitrary default margin which should be close enough to zero.
 constexpr float kDefaultMargin = 0.0001f;
 static bool equalsWithinMargin(float expected, float value, float margin = kDefaultMargin) {
@@ -2058,10 +2074,7 @@ void SkiaRenderEngine::drawLayersInternal(
                 canvas->concat(getSkM44(layer.blurRegionTransform).asM33());
                 SkPaint paint;
                 paint.setAntiAlias(true);
-                paint.setColor(panel                                        ? 0xB3000000
-                                       : region.isOnPanel()                 ? 0x59666666
-                                       : region.material == BlurRegion::kFaceLight ? 0xA6F2F2F2
-                                                                            : 0x8C1C1C1E);
+                paint.setColor(getFlatFill(region));
                 paint.setAlphaf(paint.getAlphaf() * region.alpha);
                 canvas->drawRRect(getBlurRRect(region), paint);
             }

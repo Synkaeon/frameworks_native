@@ -400,6 +400,81 @@ const SkString kEffectSource_CosGlassEffect(LENS_SKSL R"(
     }
 )");
 
+// How the backdrop of HyperOS 4 turns the blur dark, measured on a phone: a dark app comes out as
+// #1B1B1B, and colors get stronger. Bright ones level off, so that white text stays readable.
+#define HYPER_OS_BACKDROP_SKSL                                                     \
+    "const half3 LUMA = half3(0.2126, 0.7152, 0.0722);\n"                          \
+    "half3 hyperOsBackdrop(half3 color) {\n"                                       \
+    "    half luma = dot(color, LUMA);\n"                                          \
+    "    half level = 0.06 + luma * (0.5 - 0.14 * luma);\n"                        \
+    "    return max(level + (color - luma) * (0.9 - 0.4 * luma), half3(0.0));\n"   \
+    "}\n"
+
+const SkString kEffectSource_ShadePanelEffect(HYPER_OS_BACKDROP_SKSL R"(
+    uniform shader blurredInput;
+    // 1 for One UI, 0 for HyperOS.
+    uniform float isOneUi;
+
+    half4 main(float2 xy) {
+        half3 color = blurredInput.eval(xy).rgb;
+        if (isOneUi < 0.5) return half4(saturate(hyperOsBackdrop(color)), 1.0);
+        // One UI 9 makes the colors a quarter stronger and brings all values into a narrow range,
+        // from 15 to 255 into 34.4 to 174.7.
+        half luma = dot(color, LUMA);
+        color = saturate(mix(half3(luma), color, 1.25));
+        color = saturate((color - 0.0588) * 1.0625);
+        return half4(0.1349 + 0.5502 * color, 1.0);
+    }
+)");
+
+// The glass of HyperOS 4 on its backdrop, after measurements on a phone. It is a bit brighter than
+// what is around it. Its rim is not white: it takes the color of what is further out, as curved
+// glass reflects it. Two lights make it bright, one from above at the left and a weaker one from
+// the other side, with a soft darker band inside.
+const SkString kEffectSource_HyperOsGlassEffect(LENS_NORMAL_SKSL HYPER_OS_BACKDROP_SKSL R"(
+    uniform shader blurredInput;
+    uniform float4 bounds;
+    // The radius of the corners at the top and at the bottom.
+    uniform float2 radius;
+    // One dp, and how far out the rim reflects, in pixels.
+    uniform float dp;
+    uniform float reach;
+
+    float roundRect(float2 p, float2 h, float r) {
+        float2 q = abs(p) - (h - r);
+        return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    }
+
+    half3 body(half3 behind) {
+        half3 color = hyperOsBackdrop(behind) * 1.128 + 0.104;
+        // By the light that a color really gives off, or white text would vanish on green.
+        half lit = sqrt(dot(color * color, LUMA));
+        return color * min(1.0, 0.56 / lit);
+    }
+
+    half4 main(float2 xy) {
+        half3 color = body(blurredInput.eval(xy).rgb);
+        float2 halfSize = (bounds.zw - bounds.xy) * 0.5;
+        float2 pos = xy - (bounds.xy + halfSize);
+        float r = min(pos.y < 0.0 ? radius.x : radius.y, min(halfSize.x, halfSize.y));
+        float depth = -roundRect(pos, halfSize, r) / dp;
+        // Most of the glass is its flat middle.
+        if (depth < 5.0) {
+            float2 n = lensNormal(pos, halfSize, r);
+            float facing = dot(n, float2(-0.555, -0.832));
+            float light = min(pow(abs(facing), 1.6) * (facing > 0.0 ? 1.35 : 1.08), 1.1) *
+                    (1.0 - smoothstep(0.2, 1.9, depth));
+            float band = smoothstep(1.4, 2.6, depth) * (1.0 - smoothstep(2.6, 5.0, depth));
+            color *= half(1.0 - 0.06 * band);
+            if (light > 0.0) {
+                half3 reflected = body(blurredInput.eval(xy + n * reach).rgb);
+                color += (reflected * 0.5 + 0.075) * half(light);
+            }
+        }
+        return half4(saturate(color), 1.0);
+    }
+)");
+
 static constexpr const char* kLiquidGlassProperty = "persist.sys.synkaeon.liquid_glass";
 // The names of the screens running a DeX desktop, separated by '|', which have Liquid Glass even
 // with the system switch off.
@@ -747,6 +822,7 @@ static SkV3 glassRay(const SkRRect& region, int32_t material, bool liquidGlass, 
 }
 
 float BlurFilter::lensReach(const SkRRect& region, int32_t material) const {
+    if (material == BlurRegion::kHyperOsGlass) return 32.0f * densityScale();
     const SkV3 ray = glassRay(region, material, mLiquidGlass, 0.0f);
     return std::max(glassLens(region, material, mLiquidGlass).shift, ray.z > 0.0f ? ray.y : 0.0f);
 }
@@ -903,7 +979,9 @@ BlurFilter::BlurFilter(RuntimeEffectManager& effectManager, const float maxCross
       : mMaxCrossFadeRadius(maxCrossFadeRadius),
         mMixEffect(effectManager.mKnownEffects[kBlurFilter_MixEffect]),
         mLiquidGlassEffect(effectManager.mKnownEffects[kLiquidGlassEffect]),
-        mCosGlassEffect(effectManager.mKnownEffects[kCosGlassEffect]) {}
+        mCosGlassEffect(effectManager.mKnownEffects[kCosGlassEffect]),
+        mShadePanelEffect(effectManager.mKnownEffects[kShadePanelEffect]),
+        mHyperOsGlassEffect(effectManager.mKnownEffects[kHyperOsGlassEffect]) {}
 
 float BlurFilter::getMaxCrossFadeRadius() const {
     return mMaxCrossFadeRadius;
@@ -954,6 +1032,27 @@ SkPaint BlurFilter::setupBlurPaint(SkCanvas* canvas, const uint32_t blurRadius,
     return paint;
 }
 
+sk_sp<SkShader> BlurFilter::makeStyleGlass(const SkRRect& region, int32_t material,
+                                           sk_sp<SkShader> blurred) const {
+    if (material == BlurRegion::kHyperOsPanel || material == BlurRegion::kOneUiPanel) {
+        if (mShadePanelEffect == nullptr) return nullptr;
+        SkRuntimeShaderBuilder panel(mShadePanelEffect);
+        panel.child("blurredInput") = std::move(blurred);
+        panel.uniform("isOneUi") = material == BlurRegion::kOneUiPanel ? 1.0f : 0.0f;
+        return panel.makeShader();
+    }
+    if (material != BlurRegion::kHyperOsGlass || mHyperOsGlassEffect == nullptr) return nullptr;
+    const GlassShape shape = glassShape(region);
+    SkRuntimeShaderBuilder glass(mHyperOsGlassEffect);
+    glass.child("blurredInput") = std::move(blurred);
+    glass.uniform("bounds") = SkV4{shape.bounds.fLeft, shape.bounds.fTop, shape.bounds.fRight,
+                                   shape.bounds.fBottom};
+    glass.uniform("radius") = shape.radius;
+    glass.uniform("dp") = densityScale();
+    glass.uniform("reach") = lensReach(region, material);
+    return glass.makeShader();
+}
+
 void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
                                 const uint32_t blurRadius, const float zoomScale,
                                 const float blurAlpha,
@@ -969,6 +1068,14 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
     SkSamplingOptions linearSampling(SkFilterMode::kLinear, SkMipmapMode::kNone);
     const auto blurShader = blurredImage->makeShader(SkTileMode::kMirror, SkTileMode::kMirror,
                                                      linearSampling, &blurMatrix);
+
+    if (sk_sp<SkShader> glass = makeStyleGlass(effectRegion, material, blurShader)) {
+        // It doesn't fade with a small radius, as its content relies on the dark backdrop.
+        paint.setShader(std::move(glass));
+        paint.setAntiAlias(true);
+        canvas->drawRRect(effectRegion, paint);
+        return;
+    }
 
     const int32_t regionMaterial = material;
     // Dimmed glass is the same glass otherwise, so everything below handles it as material 0.

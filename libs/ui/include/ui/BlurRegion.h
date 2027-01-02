@@ -60,9 +60,17 @@ struct BlurRegion {
     // The dock of the launcher, below the glass on it.
     static constexpr int32_t kDock = 11;
 
-    // Glass that the ColorOS shade draws behind itself over its whole window.
+    // The dark backdrop of HyperOS, and the glass of its tiles and cards on it.
+    static constexpr int32_t kHyperOsPanel = 18;
+    static constexpr int32_t kHyperOsGlass = 19;
+
+    // The backdrop of One UI, which has no glass on it.
+    static constexpr int32_t kOneUiPanel = 20;
+
+    // Glass that the shade of a style draws behind itself over its whole window.
     bool isShadeBackdrop() const {
-        return material == kPanelDark || material == kPanelLight || material == kBouncer;
+        return material == kPanelDark || material == kPanelLight || material == kBouncer ||
+                material == kHyperOsPanel || material == kOneUiPanel;
     }
 
     // SystemUI keeps the region of such glass at the lowest alpha while the glass is away. It only
@@ -74,7 +82,8 @@ struct BlurRegion {
 
     // Glass on a panel or on the dimmed shade: tiles in either theme, and cards in the dark one.
     bool isOnPanel() const {
-        return material == 1 || material == 3 || material == 14 || material == 17;
+        return material == 1 || material == 3 || material == 14 || material == 17 ||
+                material == kHyperOsGlass;
     }
 
     // Content relies on the tone of this glass, so it is a flat fill where blur is off.
