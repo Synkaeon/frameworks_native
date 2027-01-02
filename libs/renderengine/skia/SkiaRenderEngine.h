@@ -288,6 +288,9 @@ private:
     bool canReduceBackdrop(SkISize outputSize) const;
     bool coversOutputWithBlur(const LayerSettings& layer, const DisplaySettings& display,
                               SkCanvas* dstCanvas);
+    float getBlurInputCopyScale(const LayerSettings& layer, SkISize size) const;
+    bool copyBlurInput(SkSurface* source, float scale, sk_sp<SkSurface>* copy) const;
+    void resetBlurSurfaces();
     void drawShadow(SkCanvas* canvas, const SkRRect& casterRRect,
                     const ShadowSettings& shadowSettings, float outputScale = 1.0f);
     std::future<void> drainOOPRBuffers(const std::vector<OoprLayer>& layers) override;
@@ -361,17 +364,35 @@ private:
     sk_sp<SkSurface> mCompositionLayerSurface;
     // Copy of the destination used as the input of an upper blur layer that cross-fades with it.
     sk_sp<SkSurface> mBlurInputCopySurface;
-    // What is behind a blur that covers the output, at a reduced size.
-    sk_sp<SkSurface> mReducedBackdropSurface;
-
-    // Content behind a full-screen blur whose layer asks for a static backdrop.
+    // What is behind a blur that covers the output, kept across frames.
+    struct BlurBackdrop {
+        sk_sp<SkSurface> surface;
+        // Another one each time the surface is drawn, 0 if the picture is good for one frame alone.
+        uint64_t pictureId = 0;
+        // DisplaySettings::blurBackdropId of what is in the picture, 0 if that is not known.
+        uint64_t contentId = 0;
+    };
+    // The live one, at a reduced size. It is drawn again when its content changes.
+    BlurBackdrop mLiveBackdrop;
+    // The one of a full-screen blur whose layer asks for a static backdrop. There is only one
+    // picture of the same content: it moves here from the live one, and back at its end.
     struct StaticBackdrop {
         DisplaySettings display;
         uint32_t blurLayerId = 0;
         long dimmingRatio = 0;
-        sk_sp<SkSurface> surface;
+        BlurBackdrop backdrop;
     };
     StaticBackdrop mStaticBackdrop;
+    uint64_t mLastBackdropPictureId = 0;
+
+    // The last blur of such a picture. The image belongs to the blur filter.
+    struct KeptBlur {
+        uint64_t pictureId = 0;
+        uint32_t radius = 0;
+        SkRect rect = SkRect::MakeEmpty();
+        sk_sp<SkImage> image;
+    };
+    KeptBlur mKeptBlur;
 
     // Mutex guarding rendering operations, so that internal state related to
     // rendering that is potentially modified by multiple threads is guaranteed thread-safe.

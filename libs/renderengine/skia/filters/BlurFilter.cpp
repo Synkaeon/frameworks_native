@@ -1003,6 +1003,25 @@ float BlurFilter::getMaxCrossFadeRadius() const {
     return mMaxCrossFadeRadius;
 }
 
+void BlurFilter::drawScaledInput(SkCanvas* canvas, const sk_sp<SkImage>& input,
+                                 float scale) const {
+    const SkMatrix matrix = SkMatrix::Scale(scale, scale);
+    // At half the size each pixel is right between four of the input, so this is their mean.
+    sk_sp<SkShader> shader =
+            input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
+                              SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone),
+                              &matrix);
+    if (scale <= kInputScale && mQuarterResDownSampleBlurEffect != nullptr) {
+        SkRuntimeShaderBuilder downSample(mQuarterResDownSampleBlurEffect);
+        downSample.child("child") = std::move(shader);
+        shader = downSample.makeShader();
+    }
+    SkPaint paint;
+    paint.setShader(std::move(shader));
+    paint.setBlendMode(SkBlendMode::kSrc);
+    canvas->drawPaint(paint);
+}
+
 SkPaint BlurFilter::setupBlurPaint(SkCanvas* canvas, const uint32_t blurRadius,
                                    const float zoomScale, const float blurAlpha,
                                    const SkRect& blurRect, sk_sp<SkImage> blurredImage,
@@ -1031,6 +1050,8 @@ SkPaint BlurFilter::setupBlurPaint(SkCanvas* canvas, const uint32_t blurRadius,
                     blurRect.height() * (1 - zoomScale) / 2.0f);
             inputMatrix.preScale(zoomScale, zoomScale);
         }
+
+        inputMatrix.preScale(1.0f / mInputImageScale, 1.0f / mInputImageScale);
 
         SkRuntimeShaderBuilder blurBuilder(mMixEffect);
         blurBuilder.child("blurredInput") = blurShader;
@@ -1202,6 +1223,7 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         if (!canvas->getTotalMatrix().invert(&inputMatrix)) {
             ALOGE("matrix was unable to be inverted");
         }
+        inputMatrix.preScale(1.0f / mInputImageScale, 1.0f / mInputImageScale);
         glass.child("originalInput") =
                 input != nullptr
                         ? input->makeShader(SkTileMode::kMirror, SkTileMode::kMirror,

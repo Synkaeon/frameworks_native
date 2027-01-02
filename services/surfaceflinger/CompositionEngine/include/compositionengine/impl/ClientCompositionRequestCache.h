@@ -62,5 +62,22 @@ private:
     std::deque<std::pair<uint64_t /* bufferId */, ClientCompositionRequest>> mCache;
 };
 
+// Tells whether what a blur shows has changed since the last composition of an output. As long as it
+// has not, RenderEngine can use its picture of the layers behind the blur again, also while the
+// blurred window itself moves or scrolls. Like the cache above, it holds no reference to a buffer.
+class BlurBackdropTracker {
+public:
+    // Sets DisplaySettings::blurBackdropId and blurBackdropLayers for the lowest blur in the layers.
+    void update(renderengine::DisplaySettings& display,
+                const std::vector<LayerFE::LayerSettings>& layerSettings);
+
+private:
+    uint64_t mId = 0;
+    renderengine::DisplaySettings mDisplay;
+    std::vector<LayerFE::LayerSettings> mLayers;
+    // All layers of a composition are dimmed by the brightest one, which can be above the blur.
+    float mMaxWhitePointNits = 0.0f;
+};
+
 } // namespace compositionengine::impl
 } // namespace android

@@ -364,10 +364,13 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
         const auto sourceShader =
                 input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
                                   SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone));
+        // An input that has that size already is copied, which the last effect does without a radius.
+        const auto& effect = mInputImageScale <= kInputScale ? mUpSampleBlurEffect
+                                                             : mQuarterResDownSampleBlurEffect;
         blurInto(surfaces[0], std::move(sourceShader), sourceRect, blurMatrix,
                  usesPreallocatedTextures,
-                 0, // unused blur radius. The blur effect hardcodes the radius.
-                 1.0f, mQuarterResDownSampleBlurEffect, "QuarterResDownsample");
+                 0, // no blur radius. The down-sample effect hardcodes the radius.
+                 1.0f, effect, "QuarterResDownsample");
     }
 
     // Relocate tracking variables across async barriers. If we are not running asynchronously,

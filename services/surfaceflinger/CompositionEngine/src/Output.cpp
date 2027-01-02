@@ -1501,6 +1501,8 @@ base::expected<base::unique_fd, status_t> Output::composeSurfaces(
                                             clientCompositionLayers);
     }
 
+    mBlurBackdropTracker.update(clientCompositionDisplay, clientCompositionLayers);
+
     // We boost GPU frequency here because there will be color spaces conversion
     // or complex GPU shaders and it's expensive. We boost the GPU frequency so that
     // GPU composition can finish in time. We must reset GPU frequency afterwards,
