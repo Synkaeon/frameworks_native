@@ -1002,12 +1002,15 @@ static bool reducedBlurBackdropEnabled() {
 #endif
 }
 
-// Layers behind `layer` may be drawn at reduced resolution if its plain blur covers the output.
-bool SkiaRenderEngine::canDrawBackdropReduced(const LayerSettings& layer,
-                                              const DisplaySettings& display,
-                                              SkCanvas* dstCanvas) {
-    if (!reducedBlurBackdropEnabled() || CC_UNLIKELY(mCapture.isCaptureRunning()) ||
-        !mBlurFilter->supportsScaledInput() || !mBlurFilter->drawsPlainBlur()) {
+// Whether the blur filter takes an input of reduced resolution.
+bool SkiaRenderEngine::canReduceBackdrop() const {
+    return reducedBlurBackdropEnabled() && mBlurFilter->supportsScaledInput();
+}
+
+// Whether the plain blur of `layer` covers the output, so that nothing behind it stays sharp.
+bool SkiaRenderEngine::coversOutputWithBlur(const LayerSettings& layer,
+                                            const DisplaySettings& display, SkCanvas* dstCanvas) {
+    if (CC_UNLIKELY(mCapture.isCaptureRunning()) || !mBlurFilter->drawsPlainBlur()) {
         return false;
     }
     if (layer.backgroundBlurRadius < kReducedBackdropMinBlurRadius ||
@@ -1217,15 +1220,17 @@ void SkiaRenderEngine::drawLayersInternal(
     const LayerSettings* staticBlurLayer = nullptr;
     StaticBackdrop staticBackdrop;
     bool reusesStaticBackdrop = false;
+    const float blurBackdropScale =
+            mBlurFilter && canReduceBackdrop() ? kReducedBackdropScale : 1.0f;
     const SkImageInfo backdropInfo = dstSurface->imageInfo().makeWH(
-            std::max(1, static_cast<int>(std::ceil(dstSurface->width() * kReducedBackdropScale))),
-            std::max(1, static_cast<int>(std::ceil(dstSurface->height() * kReducedBackdropScale))));
+            std::max(1, static_cast<int>(std::ceil(dstSurface->width() * blurBackdropScale))),
+            std::max(1, static_cast<int>(std::ceil(dstSurface->height() * blurBackdropScale))));
     if (mBlurFilter) {
         if (display.blurSessionId != 0 && !display.skipBlurTracking && !mInProtectedContext) {
             for (const auto& layer : layers) {
                 if (layer.blurThrottlingTargetFps < 0 &&
                     layerSamplesBehind(layer, ctModifiesAlpha) &&
-                    canDrawBackdropReduced(layer, display, dstCanvas)) {
+                    coversOutputWithBlur(layer, display, dstCanvas)) {
                     staticBlurLayer = &layer;
                     break;
                 }
@@ -1262,7 +1267,9 @@ void SkiaRenderEngine::drawLayersInternal(
                 continue;
             }
             // Backdrop fully overwritten by the blur: render it straight to a low-res blur input.
-            if (!hasBlur && canDrawBackdropReduced(layer, display, dstCanvas)) {
+            if (reusesStaticBackdrop ||
+                (!hasBlur && canReduceBackdrop() &&
+                 coversOutputWithBlur(layer, display, dstCanvas))) {
                 sk_sp<SkSurface> backdrop = reusesStaticBackdrop
                         ? mStaticBackdrop.surface
                         : dstSurface->makeSurface(backdropInfo);
@@ -1277,7 +1284,7 @@ void SkiaRenderEngine::drawLayersInternal(
                     canvas = activeSurface->getCanvas();
                     canvas->restoreToCount(1);
                     blurCompositionLayer = &layer;
-                    backdropScale = kReducedBackdropScale;
+                    backdropScale = blurBackdropScale;
                     hasBlur = true;
                     break;
                 }
@@ -1676,23 +1683,24 @@ void SkiaRenderEngine::drawLayersInternal(
 
             // TODO(b/182216890): Filter out empty layers earlier
             if (blurRect.width() > 0 && blurRect.height() > 0) {
-                // A layer below has blur too, so its backdrop was not drawn in low resolution.
+                // The backdrop was drawn straight to the output, as a layer below has blur too or
+                // the filter needs the full resolution.
                 if (!blurInput && &layer == staticBlurLayer) {
                     if (sk_sp<SkSurface> backdrop = activeSurface->makeSurface(backdropInfo)) {
-                        SFTRACE_NAME("ReducedBlurBackdrop");
+                        SFTRACE_NAME("CopyStaticBlurBackdrop");
                         SkPaint copyPaint;
                         copyPaint.setBlendMode(SkBlendMode::kSrc);
                         SkCanvas* copyCanvas = backdrop->getCanvas();
                         copyCanvas->clear(SK_ColorTRANSPARENT);
                         {
                             SkAutoCanvasRestore copyAutoRestore(copyCanvas, true);
-                            copyCanvas->scale(kReducedBackdropScale, kReducedBackdropScale);
+                            copyCanvas->scale(blurBackdropScale, blurBackdropScale);
                             copyCanvas->drawImage(activeSurface->makeTemporaryImage(), 0, 0,
                                                   SkSamplingOptions(SkFilterMode::kLinear),
                                                   &copyPaint);
                         }
                         blurInput = backdrop->makeTemporaryImage();
-                        blurInputScale = kReducedBackdropScale;
+                        blurInputScale = blurBackdropScale;
                         staticBackdrop.surface = std::move(backdrop);
                         mStaticBackdrop = staticBackdrop;
                     }
