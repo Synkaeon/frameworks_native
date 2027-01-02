@@ -285,11 +285,11 @@ private:
     std::shared_ptr<AutoBackendTexture::LocalRef> getOrCreateBackendTexture(
             const sp<GraphicBuffer>& buffer, bool isOutputBuffer) REQUIRES(mRenderingMutex);
     void initCanvas(SkCanvas* canvas, const DisplaySettings& display);
-    bool canReduceBackdrop() const;
+    bool canReduceBackdrop(SkISize outputSize) const;
     bool coversOutputWithBlur(const LayerSettings& layer, const DisplaySettings& display,
                               SkCanvas* dstCanvas);
     void drawShadow(SkCanvas* canvas, const SkRRect& casterRRect,
-                    const ShadowSettings& shadowSettings);
+                    const ShadowSettings& shadowSettings, float outputScale = 1.0f);
     std::future<void> drainOOPRBuffers(const std::vector<OoprLayer>& layers) override;
     void drawLayersInternal(const std::shared_ptr<std::promise<FenceResult>>&& resultPromise,
                             const DisplaySettings& display,
@@ -361,6 +361,8 @@ private:
     sk_sp<SkSurface> mCompositionLayerSurface;
     // Copy of the destination used as the input of an upper blur layer that cross-fades with it.
     sk_sp<SkSurface> mBlurInputCopySurface;
+    // What is behind a blur that covers the output, at a reduced size.
+    sk_sp<SkSurface> mReducedBackdropSurface;
 
     // Content behind a full-screen blur whose layer asks for a static backdrop.
     struct StaticBackdrop {

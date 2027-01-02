@@ -144,11 +144,12 @@ void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, const
     blurInto(drawSurface,
              readImage->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
                                    SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone)),
-             srcRect, blurMatrix, inputEdgesNeedClamp, radius, alpha, blurEffect, label);
+             SkRect::Make(srcRect), blurMatrix, inputEdgesNeedClamp, radius, alpha, blurEffect,
+             label);
 }
 
 void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp<SkShader> input,
-                                      const SkIRect& srcRect, const SkMatrix& srcRectToInputMatrix,
+                                      const SkRect& srcRect, const SkMatrix& srcRectToInputMatrix,
                                       const bool inputEdgesNeedClamp, const float radius,
                                       const float alpha, const sk_sp<SkRuntimeEffect>& blurEffect,
                                       const char* label) const {
@@ -158,7 +159,7 @@ void KawaseBlurDualFilterV2::blurInto(const sk_sp<SkSurface>& drawSurface, sk_sp
     // drivers. The epsilon of 0.0001 is lifted from Skia).
     if (inputEdgesNeedClamp) {
         constexpr float insetFactor = 0.5001f;
-        SkRect insetRect = SkRect::Make(srcRect).makeInset(insetFactor, insetFactor);
+        SkRect insetRect = srcRect.makeInset(insetFactor, insetFactor);
         if (insetRect.width() < 0) {
             const float centerX = insetRect.centerX();
             insetRect.fLeft = centerX;
@@ -306,8 +307,12 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
         // sized for the whole input and blur into their top-left sub-rect, as the preallocated
         // path does.
         auto& cachedSurfaces = isProtected ? mCachedProtectedSurfaces : mCachedSurfaces;
-        const int baseWidth = std::max(input->width(), targetBlurRect.width());
-        const int baseHeight = std::max(input->height(), targetBlurRect.height());
+        // A scaled input counts with its full size, or the surfaces would be allocated again with
+        // every change of the scale.
+        const int baseWidth = std::max(static_cast<int>(input->width() / mInputImageScale),
+                                       targetBlurRect.width());
+        const int baseHeight = std::max(static_cast<int>(input->height() / mInputImageScale),
+                                        targetBlurRect.height());
         for (int i = 0; i < kMaxSurfaces; i++) {
             if (filterPasses < i) {
                 continue;
@@ -351,12 +356,15 @@ sk_sp<SkImage> KawaseBlurDualFilterV2::generateTemporaryImage(
         // For sampling Skia's API expects the inverse of what logically seems appropriate. In this
         // case one may expect Translate(blurRect.fLeft, blurRect.fTop) * Scale(kInverseInputScale)
         // but instead we must do the inverse.
-        SkMatrix blurMatrix = SkMatrix::Translate(-blurRect.fLeft, -blurRect.fTop);
+        SkMatrix blurMatrix = SkMatrix::Scale(1.0f / mInputImageScale, 1.0f / mInputImageScale);
+        blurMatrix.postTranslate(-blurRect.fLeft, -blurRect.fTop);
         blurMatrix.postScale(kInputScale, kInputScale);
+        const SkRect sourceRect = SkMatrix::Scale(mInputImageScale, mInputImageScale)
+                                          .mapRect(SkRect::Make(targetBlurRect));
         const auto sourceShader =
                 input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
                                   SkSamplingOptions(SkFilterMode::kLinear, SkMipmapMode::kNone));
-        blurInto(surfaces[0], std::move(sourceShader), targetBlurRect, blurMatrix,
+        blurInto(surfaces[0], std::move(sourceShader), sourceRect, blurMatrix,
                  usesPreallocatedTextures,
                  0, // unused blur radius. The blur effect hardcodes the radius.
                  1.0f, mQuarterResDownSampleBlurEffect, "QuarterResDownsample");

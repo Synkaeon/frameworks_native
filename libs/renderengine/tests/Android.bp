@@ -35,6 +35,7 @@ cc_test {
         "GraphiteRenderEnginePrecompileTest.cpp",
         "LayerSettingsTest.cpp",
         "PipelineCallbackHandlerTest.cpp",
+        "ReducedBlurBackdropTest.cpp",
         "RenderEngineTest.cpp",
         "RenderEngineTestUtils.cpp",
         "RenderEngineThreadedTest.cpp",

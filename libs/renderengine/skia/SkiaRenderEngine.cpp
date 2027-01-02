@@ -429,6 +429,7 @@ void SkiaRenderEngine::finishRenderingAndAbandonContexts() {
     mTextureCleanupMgr.cleanup();
     mCompositionLayerSurface.reset();
     mBlurInputCopySurface.reset();
+    mReducedBackdropSurface.reset();
     mStaticBackdrop = {};
 
     // ~SkiaGpuContext must be called before GPU API contexts are torn down.
@@ -446,6 +447,7 @@ void SkiaRenderEngine::useProtectedContext(bool useProtectedContext) {
     // have no recordingContext(), so that comparison alone cannot detect a context switch.
     mCompositionLayerSurface.reset();
     mBlurInputCopySurface.reset();
+    mReducedBackdropSurface.reset();
     mStaticBackdrop = {};
 
     // If the active context's cache management policy is to get rid of purgeable resources upon
@@ -472,6 +474,7 @@ void SkiaRenderEngine::abandonProtectedContext() {
     // May belong to the context that is about to go away.
     mCompositionLayerSurface.reset();
     mBlurInputCopySurface.reset();
+    mReducedBackdropSurface.reset();
     mStaticBackdrop = {};
     for (auto& [_, chainPtr] : mActiveBlurSwapChains) {
         if (chainPtr) {
@@ -1002,9 +1005,11 @@ static bool reducedBlurBackdropEnabled() {
 #endif
 }
 
-// Whether the blur filter takes an input of reduced resolution.
-bool SkiaRenderEngine::canReduceBackdrop() const {
-    return reducedBlurBackdropEnabled() && mBlurFilter->supportsScaledInput();
+// Whether the blur filter takes an input of reduced resolution for an output of this size.
+bool SkiaRenderEngine::canReduceBackdrop(SkISize outputSize) const {
+    // Of an odd size the last row would be a half pixel, and come out too dark.
+    return reducedBlurBackdropEnabled() && mBlurFilter->supportsScaledInput() &&
+            outputSize.width() % 2 == 0 && outputSize.height() % 2 == 0;
 }
 
 // Whether the plain blur of `layer` covers the output, so that nothing behind it stays sharp.
@@ -1220,11 +1225,12 @@ void SkiaRenderEngine::drawLayersInternal(
     const LayerSettings* staticBlurLayer = nullptr;
     StaticBackdrop staticBackdrop;
     bool reusesStaticBackdrop = false;
-    const float blurBackdropScale =
-            mBlurFilter && canReduceBackdrop() ? kReducedBackdropScale : 1.0f;
+    const bool reducesBackdrop =
+            mBlurFilter && canReduceBackdrop(dstSurface->imageInfo().dimensions());
+    const float blurBackdropScale = reducesBackdrop ? kReducedBackdropScale : 1.0f;
     const SkImageInfo backdropInfo = dstSurface->imageInfo().makeWH(
-            std::max(1, static_cast<int>(std::ceil(dstSurface->width() * blurBackdropScale))),
-            std::max(1, static_cast<int>(std::ceil(dstSurface->height() * blurBackdropScale))));
+            static_cast<int>(dstSurface->width() * blurBackdropScale),
+            static_cast<int>(dstSurface->height() * blurBackdropScale));
     if (mBlurFilter) {
         if (display.blurSessionId != 0 && !display.skipBlurTracking && !mInProtectedContext) {
             for (const auto& layer : layers) {
@@ -1251,7 +1257,13 @@ void SkiaRenderEngine::drawLayersInternal(
                     mStaticBackdrop.display == staticBackdrop.display &&
                     mStaticBackdrop.blurLayerId == staticBackdrop.blurLayerId &&
                     mStaticBackdrop.dimmingRatio == staticBackdrop.dimmingRatio;
-        } else if (mStaticBackdrop.display.namePlusId == display.namePlusId) {
+        }
+        if (!reusesStaticBackdrop &&
+            (staticBlurLayer || mStaticBackdrop.display.namePlusId == display.namePlusId)) {
+            // The next backdrop is drawn into its surface.
+            if (reducesBackdrop && mStaticBackdrop.surface) {
+                mReducedBackdropSurface = std::move(mStaticBackdrop.surface);
+            }
             mStaticBackdrop = {};
         }
 
@@ -1268,16 +1280,25 @@ void SkiaRenderEngine::drawLayersInternal(
             }
             // Backdrop fully overwritten by the blur: render it straight to a low-res blur input.
             if (reusesStaticBackdrop ||
-                (!hasBlur && canReduceBackdrop() &&
-                 coversOutputWithBlur(layer, display, dstCanvas))) {
-                sk_sp<SkSurface> backdrop = reusesStaticBackdrop
-                        ? mStaticBackdrop.surface
-                        : dstSurface->makeSurface(backdropInfo);
+                (!hasBlur && reducesBackdrop && coversOutputWithBlur(layer, display, dstCanvas))) {
+                // Kept across frames like the composition layer below.
+                if (!reusesStaticBackdrop &&
+                    (!mReducedBackdropSurface ||
+                     mReducedBackdropSurface->imageInfo() != backdropInfo ||
+                     mReducedBackdropSurface->recordingContext() !=
+                             dstSurface->recordingContext())) {
+                    mReducedBackdropSurface =
+                            context->createRenderTarget(backdropInfo, &dstSurface->props(),
+                                                        "ReducedBlurBackdrop");
+                }
+                sk_sp<SkSurface> backdrop =
+                        reusesStaticBackdrop ? mStaticBackdrop.surface : mReducedBackdropSurface;
                 if (backdrop) {
                     SFTRACE_NAME(reusesStaticBackdrop ? "StaticBlurBackdrop"
                                                       : "ReducedBlurBackdrop");
                     if (&layer == staticBlurLayer && !reusesStaticBackdrop) {
-                        staticBackdrop.surface = backdrop;
+                        // Nothing else may be drawn into it from now on.
+                        staticBackdrop.surface = std::move(mReducedBackdropSurface);
                         mStaticBackdrop = staticBackdrop;
                     }
                     activeSurface = std::move(backdrop);
@@ -1636,6 +1657,8 @@ void SkiaRenderEngine::drawLayersInternal(
             // assign dstSurface to activeSurface
             activeSurface = dstSurface;
         }
+        // Whether this layer is only seen through a blur, and drawn at a reduced size for it.
+        const bool isReduced = backdropScale != 1.0f && activeSurface != dstSurface;
 
         SkAutoCanvasRestore layerAutoSaveRestore(canvas, true);
         if (CC_UNLIKELY(mCapture.isCaptureRunning())) {
@@ -2083,7 +2106,7 @@ void SkiaRenderEngine::drawLayersInternal(
                 // looks more like the intent.
                 const auto& rrect =
                         shadowBounds.isRect() && !shadowClip.isEmpty() ? shadowClip : shadowBounds;
-                drawShadow(canvas, rrect, layer.shadow);
+                drawShadow(canvas, rrect, layer.shadow, isReduced ? backdropScale : 1.0f);
             }
 
             // TODO(b/367464660): Move this code above and
@@ -2277,7 +2300,8 @@ void SkiaRenderEngine::drawLayersInternal(
                 continue;
             }
 #endif
-            if (layer.source.buffer.useTextureFiltering) {
+            // Without a filter a reduced layer would be made of every second pixel.
+            if (layer.source.buffer.useTextureFiltering || isReduced) {
                 shader = image->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
                                            SkSamplingOptions(
                                                    {SkFilterMode::kLinear, SkMipmapMode::kNone}),
@@ -2457,6 +2481,8 @@ void SkiaRenderEngine::drawLayersInternal(
             paint.setAntiAlias(true);
             canvas->drawRRect(bounds, paint);
         } else {
+            // An edge between two pixels of the output can be in the middle of a reduced one.
+            paint.setAntiAlias(isReduced);
             canvas->drawRect(bounds.rect(), paint);
         }
         if (kGaneshFlushAfterEveryLayer) {
@@ -2649,9 +2675,10 @@ size_t SkiaRenderEngine::getMaxViewportDims() const {
 
 void SkiaRenderEngine::drawShadow(SkCanvas* canvas,
                                   const SkRRect& casterRRect,
-                                  const ShadowSettings& settings) {
+                                  const ShadowSettings& settings, float outputScale) {
     SFTRACE_CALL();
-    const float casterZ = settings.length / 2.0f;
+    // The heights and the light are in pixels of the output, whatever the canvas transform is.
+    const float casterZ = settings.length / 2.0f * outputScale;
     const auto flags =
             settings.casterIsTranslucent ? kTransparentOccluder_ShadowFlag : kNone_ShadowFlag;
 
@@ -2661,8 +2688,8 @@ void SkiaRenderEngine::drawShadow(SkCanvas* canvas,
     SkPoint lightPos = deviceFromLayer.mapPoint({settings.lightPos.x, settings.lightPos.y});
 
     SkShadowUtils::DrawShadow(canvas, SkPath::RRect(casterRRect), SkPoint3::Make(0, 0, casterZ),
-                              SkPoint3{lightPos.fX, lightPos.fY, settings.lightPos.z},
-                              settings.lightRadius, getSkColor(settings.ambientColor),
+                              SkPoint3{lightPos.fX, lightPos.fY, settings.lightPos.z * outputScale},
+                              settings.lightRadius * outputScale, getSkColor(settings.ambientColor),
                               getSkColor(settings.spotColor), flags);
 }
 
